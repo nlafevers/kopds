@@ -338,10 +338,23 @@ Calibre's `metadata.db` is a complex SQLite database that isn't optimized for OP
 - **This does NOT mirror your entire library.** Only the metadata (titles, authors, etc.) is copied to the local index. Your actual EPUB/PDF files are streamed directly from the source library only when you click "Download."
 
 ### Background Incremental Sync
-The scanner engine uses a multi-tier change detection system:
-1.  **File Stats:** Checks the modification time and size of `metadata.db`.
-2.  **Timestamp Comparison:** If the file changed, it compares the `last_modified` timestamps of individual books to perform an incremental update, rather than a full re-index.
-3.  **Pruning:** Automatically removes books from the local index that have been deleted from Calibre.
+A background worker runs one sync at startup and then repeats every `KOPDS_SYNC_INTERVAL` (default `30m`). Each sync is a delta, never a full rebuild. The scanner engine uses a multi-tier change detection system:
+1.  **File Stats:** Checks the modification time and size of `metadata.db`. If neither has changed since the last sync, the sync stops here and does no work.
+2.  **Timestamp Comparison:** If the file changed, it reads only the books whose Calibre `last_modified` timestamp is newer than the last sync (the *threshold*), and upserts them. This is an incremental update, not a full re-index.
+3.  **Pruning:** Removes books from the local index that no longer exist in Calibre, and garbage-collects any authors, tags, and series left with no remaining books.
+
+Because the index is fully derived from `metadata.db`, this handles the normal library lifecycle automatically — books you **add**, **edit**, or **delete** in Calibre appear (or disappear) at the next sync with no intervention. You should never need a manual rebuild during ordinary use.
+
+#### When the incremental model needs a manual rebuild
+The incremental read trusts Calibre's `last_modified` timestamp, and the threshold persists across restarts. A few situations break that assumption and leave the index stale in a way the automatic sync cannot repair on its own:
+
+- **Repointing KOPDS at a *different* library.** Swapping `metadata.db` for an entirely different library (not editing the same one) changes the file's stats, so a sync fires — but only books newer than the retained threshold are read. If the new library's books carry older `last_modified` values (typical for an established library), they are never inserted, leaving a partial or nearly-empty catalog. Two libraries also both number their book IDs from 1, so stale rows from the old library can survive under an ID the new library reuses.
+- **A content change Calibre doesn't reflect in `last_modified`.** Restoring an older `metadata.db`, hand-editing it, or certain bulk/plugin operations can change data without advancing `last_modified` past the threshold. The file stats differ (a sync fires) but the affected books are skipped.
+- **Recovering from a corrupted index or an interrupted sync.** A damaged `kopds.db` or a sync that failed partway is not repaired by a normal restart, because retries are still gated by the same threshold.
+
+The recovery procedure for all of these is in [Forcing a full re-index](#forcing-a-full-re-index) under Troubleshooting.
+
+> **Do not simply delete `kopds.db` to rebuild.** That file holds your **user accounts** alongside the derived index — deleting it destroys every login. Use the `sync_state` reset below, which preserves the `users` table.
 
 ### Optimized Image Pipeline
 To ensure cover thumbnails load instantly on e-ink devices:
@@ -387,6 +400,33 @@ Step-by-step deployment instructions — reverse proxy, firewall, backups, and r
 
 ### Client tries to download a directory instead of a book
 - This can happen if you give KOReader login credentials without actually creating a username and password on the KOPDS server.
+
+### Catalog is stale, partial, or empty after changing libraries
+Symptoms: after pointing KOPDS at a **different** Calibre library (a new `metadata.db`, not an edit of the same one), the catalog shows too few books, missing books, or books/authors/tags/series from the *old* library. This is expected: the incremental sync only re-reads books whose Calibre `last_modified` timestamp is newer than the last sync, and that threshold carries over from the previous library. See [When the incremental model needs a manual rebuild](#when-the-incremental-model-needs-a-manual-rebuild) for the full explanation. The fix is a forced full re-index, below.
+
+### Forcing a full re-index
+There is no dedicated rebuild command yet, but you can force the next sync to re-read the **entire** current library by clearing the sync bookkeeping. Because `kopds.db` also stores your user accounts, **do not delete the file** — clear only the `sync_state` table, which leaves `users` untouched.
+
+Run these as the KOPDS service user so the file stays owned correctly (adjust the path to your `KOPDS_DATABASE_PATH`):
+
+```bash
+sudo systemctl stop kopds
+sudo -u kopds sqlite3 /var/lib/kopds/kopds.db "DELETE FROM sync_state;"
+sudo systemctl start kopds
+```
+
+Emptying `sync_state` resets the threshold to zero, so the next startup sync re-reads every book in the current library, upserts them, prunes anything not present, and garbage-collects orphaned authors, tags, and series — all while preserving your logins. Watch it complete with `journalctl -u kopds -f`; a large library may take a few minutes.
+
+If you suspect the index itself is corrupted (not just stale), also empty the derived tables in the same session before restarting — delete from `books` first so foreign-key cascades clear the link tables, then clear the rest, but **never touch `users`**:
+
+```bash
+sudo -u kopds sqlite3 /var/lib/kopds/kopds.db \
+  "DELETE FROM books; DELETE FROM authors; DELETE FROM tags; DELETE FROM series; DELETE FROM books_search; DELETE FROM sync_state;"
+```
+
+The schema is recreated automatically on startup if needed, and the following sync repopulates everything from `metadata.db`.
+
+> **Docker:** run the same SQL with `docker exec`, e.g. `docker exec kopds sqlite3 /data/kopds.db "DELETE FROM sync_state;"` (match the in-container database path), then `docker compose restart kopds`.
 
 ---
 
