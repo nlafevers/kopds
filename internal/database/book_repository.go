@@ -829,3 +829,54 @@ func (r *sqliteBookRepository) EnforceStorageCap(ctx context.Context, path strin
 	storage := &Storage{db: r.db}
 	return storage.EnforceStorageCap(path, capMB)
 }
+
+// ResetSyncState clears the sync_state table so the next Sync treats the whole
+// library as changed and re-reads every book. The users table is untouched.
+func (r *sqliteBookRepository) ResetSyncState(ctx context.Context) error {
+	if _, err := r.db.ExecContext(ctx, "DELETE FROM sync_state"); err != nil {
+		return fmt.Errorf("failed to reset sync state: %w", err)
+	}
+	return nil
+}
+
+// PurgeIndex empties the derived index tables in a single transaction. Deleting
+// from books first lets ON DELETE CASCADE clear the link and format rows; the
+// remaining metadata and search tables are then cleared explicitly. The users
+// table is deliberately never touched, so accounts survive a purge.
+func (r *sqliteBookRepository) PurgeIndex(ctx context.Context) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Order matters: books first so foreign-key cascades remove the link and
+	// format rows, then the metadata and FTS tables that don't cascade.
+	stmts := []string{
+		"DELETE FROM books",
+		"DELETE FROM authors",
+		"DELETE FROM tags",
+		"DELETE FROM series",
+		"DELETE FROM books_search",
+		"DELETE FROM sync_state",
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("failed to purge index (%q): %w", stmt, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit index purge: %w", err)
+	}
+	return nil
+}
+
+// Vacuum reclaims disk space left behind by large deletions. VACUUM cannot run
+// inside a transaction, so it executes directly against the connection.
+func (r *sqliteBookRepository) Vacuum(ctx context.Context) error {
+	if _, err := r.db.ExecContext(ctx, "VACUUM"); err != nil {
+		return fmt.Errorf("failed to vacuum database: %w", err)
+	}
+	return nil
+}

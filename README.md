@@ -286,6 +286,12 @@ echo "mypassword" | ./kopds create-user admin --password-stdin
 
 User-management commands create and migrate the configured database automatically, so initial setup can create the first user before the server has been started.
 
+### Rebuilding the Index
+```bash
+./kopds reindex [--purge] [--vacuum]
+```
+Forces a full re-read of the Calibre library instead of the normal incremental sync. Use it when the catalog is stale after changing libraries, or to recover from a corrupted index. It **always preserves user accounts**. Stop the server before running it. See [Forcing a full re-index](#forcing-a-full-re-index) for details and the available flags.
+
 ---
 
 ## 📊 Logging
@@ -354,7 +360,7 @@ The incremental read trusts Calibre's `last_modified` timestamp, and the thresho
 
 The recovery procedure for all of these is in [Forcing a full re-index](#forcing-a-full-re-index) under Troubleshooting.
 
-> **Do not simply delete `kopds.db` to rebuild.** That file holds your **user accounts** alongside the derived index — deleting it destroys every login. Use the `sync_state` reset below, which preserves the `users` table.
+> **Do not simply delete `kopds.db` to rebuild.** That file holds your **user accounts** alongside the derived index — deleting it destroys every login. Use the [`kopds reindex`](#forcing-a-full-re-index) command instead, which preserves the `users` table.
 
 ### Optimized Image Pipeline
 To ensure cover thumbnails load instantly on e-ink devices:
@@ -405,28 +411,32 @@ Step-by-step deployment instructions — reverse proxy, firewall, backups, and r
 Symptoms: after pointing KOPDS at a **different** Calibre library (a new `metadata.db`, not an edit of the same one), the catalog shows too few books, missing books, or books/authors/tags/series from the *old* library. This is expected: the incremental sync only re-reads books whose Calibre `last_modified` timestamp is newer than the last sync, and that threshold carries over from the previous library. See [When the incremental model needs a manual rebuild](#when-the-incremental-model-needs-a-manual-rebuild) for the full explanation. The fix is a forced full re-index, below.
 
 ### Forcing a full re-index
-There is no dedicated rebuild command yet, but you can force the next sync to re-read the **entire** current library by clearing the sync bookkeeping. Because `kopds.db` also stores your user accounts, **do not delete the file** — clear only the `sync_state` table, which leaves `users` untouched.
+Use the built-in `reindex` command to force KOPDS to re-read the **entire** current library, rather than only books changed since the last sync. It preserves your user accounts in every mode, so it is always safe — unlike deleting `kopds.db`, which would destroy every login.
 
-Run these as the KOPDS service user so the file stays owned correctly (adjust the path to your `KOPDS_DATABASE_PATH`):
+Stop the server first so the command isn't competing with the background worker for the database, then run it as the service user (adjust the path to your `KOPDS_DATABASE_PATH`):
 
 ```bash
 sudo systemctl stop kopds
-sudo -u kopds sqlite3 /var/lib/kopds/kopds.db "DELETE FROM sync_state;"
+sudo -u kopds env KOPDS_DATABASE_PATH=/var/lib/kopds/kopds.db KOPDS_LIBRARY_PATH=/srv/calibre/library \
+  /opt/kopds/kopds reindex
 sudo systemctl start kopds
 ```
 
-Emptying `sync_state` resets the threshold to zero, so the next startup sync re-reads every book in the current library, upserts them, prunes anything not present, and garbage-collects orphaned authors, tags, and series — all while preserving your logins. Watch it complete with `journalctl -u kopds -f`; a large library may take a few minutes.
+`reindex` clears the sync bookkeeping and runs one full sync: every book in the current library is re-read and upserted, anything no longer present is pruned, and orphaned authors, tags, and series are garbage-collected. This resolves stale or partial catalogs after a library change.
 
-If you suspect the index itself is corrupted (not just stale), also empty the derived tables in the same session before restarting — delete from `books` first so foreign-key cascades clear the link tables, then clear the rest, but **never touch `users`**:
+Flags:
+
+- `--purge` — empty the derived index tables (books, authors, tags, series, and the search index) **before** re-reading, for recovery from a suspected corrupt index. User accounts are still preserved.
+- `--vacuum` — reclaim disk space after the re-index (useful when a large number of rows were pruned).
 
 ```bash
-sudo -u kopds sqlite3 /var/lib/kopds/kopds.db \
-  "DELETE FROM books; DELETE FROM authors; DELETE FROM tags; DELETE FROM series; DELETE FROM books_search; DELETE FROM sync_state;"
+sudo -u kopds env KOPDS_DATABASE_PATH=/var/lib/kopds/kopds.db KOPDS_LIBRARY_PATH=/srv/calibre/library \
+  /opt/kopds/kopds reindex --purge --vacuum
 ```
 
-The schema is recreated automatically on startup if needed, and the following sync repopulates everything from `metadata.db`.
+> **Docker:** run the same command with `docker exec`, e.g. `docker exec kopds ./kopds reindex` (the container already has `KOPDS_DATABASE_PATH` and `KOPDS_LIBRARY_PATH` set), then `docker compose restart kopds`.
 
-> **Docker:** run the same SQL with `docker exec`, e.g. `docker exec kopds sqlite3 /data/kopds.db "DELETE FROM sync_state;"` (match the in-container database path), then `docker compose restart kopds`.
+> **Manual fallback (no reindex binary handy):** the command is equivalent to clearing `sync_state` and restarting. If you must do it by hand, clear only that table so accounts survive — `sqlite3 /var/lib/kopds/kopds.db "DELETE FROM sync_state;"` — and **never delete `kopds.db` itself**, which holds the `users` table.
 
 ---
 

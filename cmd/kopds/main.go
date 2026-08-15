@@ -90,6 +90,14 @@ func runCLI(cfg *config.Config) {
 			os.Exit(1)
 		}
 		changePassword(cfg, username, password)
+	case "reindex":
+		purge, vacuum, err := reindexFlags(os.Args[2:])
+		if err != nil {
+			fmt.Printf("%v\n", err)
+			fmt.Printf("Usage: %s reindex [--purge] [--vacuum]\n", appName)
+			os.Exit(1)
+		}
+		reindex(cfg, purge, vacuum)
 	default:
 		fmt.Printf("Unknown command: %s\n", command)
 		printUsage()
@@ -103,8 +111,27 @@ func printUsage() {
 	fmt.Printf("  %s create-user <username>   Create a new user\n", appName)
 	fmt.Printf("  %s delete-user <username>   Delete a user\n", appName)
 	fmt.Printf("  %s change-password <user>   Change a user's password\n", appName)
+	fmt.Printf("  %s reindex [--purge] [--vacuum]  Force a full re-index of the library\n", appName)
 	fmt.Println("\nOptions for user commands:")
 	fmt.Println("  --password-stdin                Read password from stdin")
+	fmt.Println("\nOptions for reindex:")
+	fmt.Println("  --purge                         Empty the derived index tables before re-indexing (users preserved)")
+	fmt.Println("  --vacuum                        Reclaim disk space after re-indexing")
+}
+
+// reindexFlags parses the optional flags accepted by the reindex command.
+func reindexFlags(args []string) (purge, vacuum bool, err error) {
+	for _, arg := range args {
+		switch arg {
+		case "--purge":
+			purge = true
+		case "--vacuum":
+			vacuum = true
+		default:
+			return false, false, fmt.Errorf("unknown reindex option: %s", arg)
+		}
+	}
+	return purge, vacuum, nil
 }
 
 func openCLIStorage(cfg *config.Config) (*sql.DB, domain.UserRepository) {
@@ -191,6 +218,75 @@ func changePassword(cfg *config.Config, username, password string) {
 	logger.LogCLISuccess(nil, operation, username)
 	fmt.Printf("Password for user '%s' updated successfully.\n", username)
 }
+
+// reindex forces a full re-index of the Calibre library. It runs synchronously
+// (unlike the background worker) and preserves the users table in every mode.
+func reindex(cfg *config.Config, purge, vacuum bool) {
+	operation := "reindex"
+
+	// A reindex reads metadata.db, so the library must be reachable. The other
+	// CLI commands skip this because they only touch the local database.
+	if err := cfg.Validate(); err != nil {
+		logger.LogCLIFailure(nil, operation, "", "invalid configuration: "+err.Error())
+		fmt.Printf("Cannot reindex: %v\n", err)
+		os.Exit(1)
+	}
+
+	db, err := database.OpenSQLite(cfg.DatabasePath, true)
+	if err != nil {
+		logger.LogCLIFailure(nil, operation, "", "failed to open database: "+err.Error())
+		fmt.Printf("Failed to connect to database: %v\n", err)
+		os.Exit(1)
+	}
+	defer db.Close()
+
+	if err := database.Migrate(db); err != nil {
+		logger.LogCLIFailure(nil, operation, "", "failed to run migrations: "+err.Error())
+		fmt.Printf("Failed to run migrations: %v\n", err)
+		os.Exit(1)
+	}
+
+	bookRepo := database.NewBookRepository(db, slog.Default())
+	ctx := context.Background()
+
+	if purge {
+		if err := bookRepo.PurgeIndex(ctx); err != nil {
+			logger.LogCLIFailure(nil, operation, "", "failed to purge index: "+err.Error())
+			fmt.Printf("Failed to purge index: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("Cleared derived index tables (user accounts preserved).")
+	} else {
+		// The soft path resets only the sync bookkeeping; a full re-read then
+		// upserts every book and prunes anything no longer in the library.
+		if err := bookRepo.ResetSyncState(ctx); err != nil {
+			logger.LogCLIFailure(nil, operation, "", "failed to reset sync state: "+err.Error())
+			fmt.Printf("Failed to reset sync state: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	engine := scanner.NewSyncEngine(bookRepo, cfg.LibraryPath, cfg.DatabasePath, cfg.StorageCapMB, slog.Default())
+	fmt.Println("Re-indexing library from Calibre; this may take a few minutes for large libraries...")
+	if err := engine.Sync(ctx); err != nil {
+		logger.LogCLIFailure(nil, operation, "", "sync failed: "+err.Error())
+		fmt.Printf("Reindex failed: %v\n", err)
+		os.Exit(1)
+	}
+
+	if vacuum {
+		if err := bookRepo.Vacuum(ctx); err != nil {
+			logger.LogCLIFailure(nil, operation, "", "vacuum failed: "+err.Error())
+			fmt.Printf("Reindex completed but vacuum failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("Reclaimed unused disk space.")
+	}
+
+	logger.LogCLISuccess(nil, operation, "")
+	fmt.Println("Reindex completed successfully.")
+}
+
 func passwordFromArgs(args []string, stdin io.Reader, stdout io.Writer) (string, error) {
 	switch len(args) {
 	case 0:

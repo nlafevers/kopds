@@ -288,6 +288,97 @@ func TestPruneMissingCalibreIDs_RemovesOrphanedMetadata(t *testing.T) {
 	}
 }
 
+// TestReindexHelpers_PreserveUsers verifies that ResetSyncState and PurgeIndex
+// clear the derived index while leaving user accounts intact, and that Vacuum
+// runs cleanly. This is the safety guarantee behind the `reindex` CLI command:
+// a rebuild must never destroy logins.
+func TestReindexHelpers_PreserveUsers(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "kopds-reindex-*.db")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	dbPath := tmpFile.Name()
+	tmpFile.Close()
+	defer os.Remove(dbPath)
+
+	db, err := OpenSQLite(dbPath, true)
+	if err != nil {
+		t.Fatalf("failed to open database: %v", err)
+	}
+	defer db.Close()
+
+	if err := Migrate(db); err != nil {
+		t.Fatalf("failed to migrate database: %v", err)
+	}
+
+	repo := NewBookRepository(db, slog.Default())
+	userRepo := NewUserRepository(db, slog.Default())
+	ctx := context.Background()
+
+	// Seed a user that must survive every reindex operation.
+	if err := userRepo.CreateUserIfNotExists(ctx, &domain.User{Username: "admin", Password: "hash"}); err != nil {
+		t.Fatalf("failed to create user: %v", err)
+	}
+
+	// Seed a book with author, tag, and series so the derived tables are populated.
+	book := &domain.Book{
+		UUID: "uuid-1", Title: "Indexed Book", Path: "/book", CalibreID: 1,
+		Authors: []domain.Author{{Name: "Some Author", Sort: "Author, Some"}},
+		Tags:    []domain.Tag{{Name: "SomeTag"}},
+		Series:  &domain.Series{Name: "Some Series"},
+	}
+	if err := repo.Upsert(ctx, book); err != nil {
+		t.Fatalf("failed to upsert book: %v", err)
+	}
+	if err := repo.SetSyncState(ctx, "calibre_mtime", "12345"); err != nil {
+		t.Fatalf("failed to set sync state: %v", err)
+	}
+
+	count := func(table string) int {
+		t.Helper()
+		var n int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n); err != nil {
+			t.Fatalf("failed to count %s: %v", table, err)
+		}
+		return n
+	}
+
+	// ResetSyncState clears only sync_state; the index and users are untouched.
+	if err := repo.ResetSyncState(ctx); err != nil {
+		t.Fatalf("ResetSyncState failed: %v", err)
+	}
+	if got := count("sync_state"); got != 0 {
+		t.Errorf("expected sync_state empty after reset, got %d rows", got)
+	}
+	if got := count("books"); got != 1 {
+		t.Errorf("expected books untouched by ResetSyncState, got %d", got)
+	}
+	if got := count("users"); got != 1 {
+		t.Errorf("expected users preserved by ResetSyncState, got %d", got)
+	}
+
+	// PurgeIndex empties every derived table but preserves users.
+	if err := repo.PurgeIndex(ctx); err != nil {
+		t.Fatalf("PurgeIndex failed: %v", err)
+	}
+	for _, table := range []string{"books", "authors", "tags", "series", "books_search", "books_authors_link", "books_tags_link", "sync_state"} {
+		if got := count(table); got != 0 {
+			t.Errorf("expected %s empty after PurgeIndex, got %d rows", table, got)
+		}
+	}
+	if got := count("users"); got != 1 {
+		t.Errorf("expected users preserved by PurgeIndex, got %d", got)
+	}
+
+	// Vacuum must run without error (it cannot run inside a transaction).
+	if err := repo.Vacuum(ctx); err != nil {
+		t.Fatalf("Vacuum failed: %v", err)
+	}
+	if got := count("users"); got != 1 {
+		t.Errorf("expected users preserved by Vacuum, got %d", got)
+	}
+}
+
 // TestListRecent_OrderPreserved verifies that ListRecent returns books in
 // descending timestamp order and that all relations are hydrated correctly.
 func TestListRecent_OrderPreserved(t *testing.T) {

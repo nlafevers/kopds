@@ -62,6 +62,19 @@ if [[ $CLI_OUTPUT != *"User '$USER' created successfully."* ]]; then
 fi
 echo "PASS [CLI create-user]"
 
+# Verify the reindex command is wired and rejects unknown flags (a dependency-free
+# check that does not require a full Calibre metadata.db fixture).
+echo "Checking reindex flag validation..."
+if REINDEX_OUTPUT=$(KOPDS_DATABASE_PATH=$DB ./$BIN_NAME reindex --bogus 2>&1); then
+    echo "FAIL [CLI reindex]: expected non-zero exit for unknown flag, got success: $REINDEX_OUTPUT"
+    exit 1
+fi
+if [[ $REINDEX_OUTPUT != *"unknown reindex option"* ]]; then
+    echo "FAIL [CLI reindex]: expected 'unknown reindex option' message, got: $REINDEX_OUTPUT"
+    exit 1
+fi
+echo "PASS [CLI reindex flag validation]"
+
 # Start server in background
 echo "Starting KOPDS server..."
 export KOPDS_PORT=$PORT

@@ -18,6 +18,16 @@ type BookRepository interface {
 	GetSyncState(ctx context.Context, key string) (string, error)
 	SetSyncState(ctx context.Context, key, value string) error
 	EnforceStorageCap(ctx context.Context, path string, capMB int) (bool, error)
+	// ResetSyncState clears the sync bookkeeping so the next Sync re-reads the
+	// entire Calibre library rather than only books changed since the last run.
+	ResetSyncState(ctx context.Context) error
+	// PurgeIndex empties the derived index tables (books and everything that
+	// cascades or hangs off them) while leaving the users table intact. It is
+	// used to recover from a corrupted index before a full re-sync.
+	PurgeIndex(ctx context.Context) error
+	// Vacuum reclaims disk space left by large deletions. It must run outside a
+	// transaction.
+	Vacuum(ctx context.Context) error
 }
 
 // UserRepository defines the interface for user data access.
