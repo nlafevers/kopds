@@ -181,6 +181,113 @@ func TestBookRepository_UpsertAndSearch(t *testing.T) {
 	}
 }
 
+// TestPruneMissingCalibreIDs_RemovesOrphanedMetadata verifies that pruning
+// books that no longer exist in Calibre also garbage-collects authors, tags,
+// and series that are left with no referencing book. This reproduces the bug
+// where repointing a deployment at a different Calibre library left orphaned
+// rows that were still served in the OPDS feed.
+func TestPruneMissingCalibreIDs_RemovesOrphanedMetadata(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "kopds-orphan-*.db")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	dbPath := tmpFile.Name()
+	tmpFile.Close()
+	defer os.Remove(dbPath)
+
+	db, err := OpenSQLite(dbPath, true)
+	if err != nil {
+		t.Fatalf("failed to open database: %v", err)
+	}
+	defer db.Close()
+
+	if err := Migrate(db); err != nil {
+		t.Fatalf("failed to migrate database: %v", err)
+	}
+
+	repo := NewBookRepository(db, slog.Default())
+	ctx := context.Background()
+
+	// bookKeep references metadata that must survive the prune; bookDrop
+	// references metadata that becomes orphaned once it is pruned.
+	bookKeep := &domain.Book{
+		UUID: "uuid-keep", Title: "Kept Book", Path: "/keep", CalibreID: 1,
+		Authors: []domain.Author{{Name: "Kept Author", Sort: "Author, Kept"}},
+		Tags:    []domain.Tag{{Name: "KeptTag"}},
+		Series:  &domain.Series{Name: "Kept Series"},
+	}
+	bookDrop := &domain.Book{
+		UUID: "uuid-drop", Title: "Dropped Book", Path: "/drop", CalibreID: 2,
+		Authors: []domain.Author{{Name: "Dropped Author", Sort: "Author, Dropped"}},
+		Tags:    []domain.Tag{{Name: "DroppedTag"}},
+		Series:  &domain.Series{Name: "Dropped Series"},
+	}
+	if err := repo.Upsert(ctx, bookKeep); err != nil {
+		t.Fatalf("failed to upsert kept book: %v", err)
+	}
+	if err := repo.Upsert(ctx, bookDrop); err != nil {
+		t.Fatalf("failed to upsert dropped book: %v", err)
+	}
+
+	count := func(table string) int {
+		t.Helper()
+		var n int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n); err != nil {
+			t.Fatalf("failed to count %s: %v", table, err)
+		}
+		return n
+	}
+
+	if got := count("authors"); got != 2 {
+		t.Fatalf("expected 2 authors before prune, got %d", got)
+	}
+	if got := count("tags"); got != 2 {
+		t.Fatalf("expected 2 tags before prune, got %d", got)
+	}
+	if got := count("series"); got != 2 {
+		t.Fatalf("expected 2 series before prune, got %d", got)
+	}
+
+	// Prune everything except the kept book's Calibre ID.
+	pruned, err := repo.PruneMissingCalibreIDs(ctx, []int64{bookKeep.CalibreID})
+	if err != nil {
+		t.Fatalf("PruneMissingCalibreIDs failed: %v", err)
+	}
+	if pruned != 1 {
+		t.Fatalf("expected 1 pruned book, got %d", pruned)
+	}
+
+	if got := count("authors"); got != 1 {
+		t.Errorf("expected 1 author after prune (orphan removed), got %d", got)
+	}
+	if got := count("tags"); got != 1 {
+		t.Errorf("expected 1 tag after prune (orphan removed), got %d", got)
+	}
+	if got := count("series"); got != 1 {
+		t.Errorf("expected 1 series after prune (orphan removed), got %d", got)
+	}
+
+	// The kept book's metadata must still be present and correctly named.
+	var name string
+	if err := db.QueryRowContext(ctx, "SELECT name FROM authors").Scan(&name); err != nil || name != "Kept Author" {
+		t.Errorf("expected surviving author 'Kept Author', got %q (err %v)", name, err)
+	}
+	if err := db.QueryRowContext(ctx, "SELECT name FROM series").Scan(&name); err != nil || name != "Kept Series" {
+		t.Errorf("expected surviving series 'Kept Series', got %q (err %v)", name, err)
+	}
+
+	// A second prune with the same keep set must be a no-op and leave counts stable.
+	if _, err := repo.PruneMissingCalibreIDs(ctx, []int64{bookKeep.CalibreID}); err != nil {
+		t.Fatalf("second PruneMissingCalibreIDs failed: %v", err)
+	}
+	if got := count("authors"); got != 1 {
+		t.Errorf("expected authors stable at 1 across a second prune, got %d", got)
+	}
+	if got := count("series"); got != 1 {
+		t.Errorf("expected series stable at 1 across a second prune, got %d", got)
+	}
+}
+
 // TestListRecent_OrderPreserved verifies that ListRecent returns books in
 // descending timestamp order and that all relations are hydrated correctly.
 func TestListRecent_OrderPreserved(t *testing.T) {

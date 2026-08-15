@@ -776,6 +776,24 @@ func (r *sqliteBookRepository) PruneMissingCalibreIDs(ctx context.Context, keepI
 		return 0, fmt.Errorf("failed to prune stale search rows: %w", err)
 	}
 
+	// Garbage-collect authors, tags, and series that no longer have any book
+	// referencing them. Deleting a book cascades away its link rows, but the
+	// authors/tags/series rows are never removed in the reverse direction, so
+	// a library change leaves orphans that would otherwise be served in the
+	// OPDS feed. This runs after the book/link tables are final within this
+	// transaction, so it only ever removes rows with zero references.
+	if _, err := tx.ExecContext(ctx, "DELETE FROM authors WHERE id NOT IN (SELECT author_id FROM books_authors_link)"); err != nil {
+		return 0, fmt.Errorf("failed to prune orphaned authors: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM books_tags_link)"); err != nil {
+		return 0, fmt.Errorf("failed to prune orphaned tags: %w", err)
+	}
+	// The `series_id IS NOT NULL` guard is required: NOT IN against a subquery
+	// containing NULL yields NULL for every row, which would delete nothing.
+	if _, err := tx.ExecContext(ctx, "DELETE FROM series WHERE id NOT IN (SELECT series_id FROM books WHERE series_id IS NOT NULL)"); err != nil {
+		return 0, fmt.Errorf("failed to prune orphaned series: %w", err)
+	}
+
 	pruned, err := result.RowsAffected()
 	if err != nil {
 		return 0, fmt.Errorf("failed to read prune count: %w", err)
