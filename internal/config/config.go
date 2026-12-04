@@ -35,6 +35,11 @@ func Load() (*Config, error) {
 	viper.SetConfigType("yaml")
 	viper.AddConfigPath(".")
 	viper.AddConfigPath("./config")
+	if dir, err := os.UserConfigDir(); err == nil {
+		viper.AddConfigPath(filepath.Join(dir, "kopds"))
+	}
+	viper.AddConfigPath("/var/lib/kopds")
+	viper.AddConfigPath("/etc/kopds")
 
 	viper.SetDefault("library_path", "")
 	viper.SetDefault("port", 8080)

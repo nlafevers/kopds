@@ -66,6 +66,33 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadConfigFromUserConfigDir(t *testing.T) {
+	tmp := t.TempDir()
+	// XDG_CONFIG_HOME overrides $HOME/.config; os.UserConfigDir() respects it.
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	os.Unsetenv("KOPDS_LOG_LEVEL")
+
+	cfgDir := filepath.Join(tmp, "kopds")
+	if err := os.MkdirAll(cfgDir, 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(cfgDir, "config.yaml"),
+		[]byte("log_level: debug\n"),
+		0644,
+	); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LogLevel != "debug" {
+		t.Errorf("want log_level=debug from config file in UserConfigDir, got %s", cfg.LogLevel)
+	}
+}
+
 func TestPathResolution(t *testing.T) {
 	os.Setenv("KOPDS_DATABASE_PATH", "my.db")
 	os.Setenv("KOPDS_LOG_PATH", "my.log")
