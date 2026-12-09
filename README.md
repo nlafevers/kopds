@@ -1,7 +1,7 @@
 # KOPDS - Lightweight OPDS Server
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Go Report Card](https://goreportcard.com/badge/github.com/nlafevers/kopds)](https://goreportcard.com/report/github.com/nlafevers/kopds)
+[![Go Reference](https://pkg.go.dev/badge/github.com/nlafevers/kopds.svg)](https://pkg.go.dev/github.com/nlafevers/kopds)
 
 <p align="center">
 <img width="768" height="780" alt="KOPDS screenshot" src="https://github.com/user-attachments/assets/84e829a7-77e4-45d7-bbc8-3d4f61f50b9f" />
